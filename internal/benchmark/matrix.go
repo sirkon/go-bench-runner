@@ -3,6 +3,9 @@ package benchmark
 import (
 	"fmt"
 	"io"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/lipgloss/table"
@@ -78,6 +81,173 @@ func errPivotDuplicateSpec(group, spec string) error {
 	return sirkonerrors.NewSentinelf("duplicate spec %q in group %q", spec, group)
 }
 
+type PivotMatrix struct {
+	data []*Result
+
+	groups []string
+	specs  []string
+}
+
+func NewPivotMatrix(src []matchedRecord) *PivotMatrix {
+	var groups []string
+	var specs []string
+
+	var sourceIdx [][2]int
+	for _, match := range src {
+		gidx := slices.Index(groups, match.group)
+		if gidx < 0 {
+			gidx = len(groups)
+			groups = append(groups, match.group)
+		}
+
+		sidx := slices.Index(specs, match.spec)
+		if sidx < 0 {
+			sidx = len(specs)
+			specs = append(specs, match.spec)
+		}
+
+		sourceIdx = append(sourceIdx, [2]int{gidx, sidx})
+	}
+
+	data := make([]*Result, len(groups)*len(specs))
+	for i, record := range src {
+		idxs := sourceIdx[i]
+		data[idxs[0]*len(specs)+idxs[1]] = new(record.res)
+	}
+
+	return &PivotMatrix{
+		data:   data,
+		groups: groups,
+		specs:  specs,
+	}
+}
+
+func (m *PivotMatrix) SpecOptimum(spec string) Result {
+	j := slices.Index(m.specs, spec)
+	var opt Result
+	empty := true
+	for i := range m.groups {
+		res := m.data[i*len(m.specs)+j]
+
+		if res == nil {
+			continue
+		}
+
+		if empty {
+			empty = false
+			opt = *res
+			opt.Name = ""
+			opt.Iterations = 0
+			continue
+		}
+
+		opt.NsPerOp = min(opt.NsPerOp, res.NsPerOp)
+		if res.HasMem {
+			if !opt.HasMem {
+				opt.HasMem = true
+				opt.BytesPerOp = res.BytesPerOp
+			} else {
+				opt.BytesPerOp = min(opt.BytesPerOp, res.BytesPerOp)
+			}
+		}
+		if res.HasAllocs {
+			if !opt.HasAllocs {
+				opt.HasAllocs = true
+				opt.AllocsPerOp = res.AllocsPerOp
+			} else {
+				opt.AllocsPerOp = min(opt.AllocsPerOp, res.AllocsPerOp)
+			}
+		}
+	}
+
+	return opt
+}
+
+type LitResult struct {
+	CPU   string
+	Mem   string
+	Alloc string
+}
+
+func (l LitResult) String() string {
+	if l.Alloc == "" && l.Mem == "" {
+		return l.CPU
+	}
+
+	var buf strings.Builder
+	buf.WriteString(grayStyle.Render("C:"))
+	buf.WriteString(l.CPU)
+
+	if l.Mem != "" {
+		buf.WriteString(grayStyle.Render(" M:"))
+		buf.WriteString(l.Mem)
+	}
+
+	if l.Alloc != "" {
+		buf.WriteString(grayStyle.Render(" A:"))
+		buf.WriteString(l.Alloc)
+	}
+
+	return buf.String()
+}
+
+func (m *PivotMatrix) RelativeInfo(group, spec string) LitResult {
+	gidx := slices.Index(m.groups, group)
+	sidx := slices.Index(m.specs, spec)
+
+	res := m.data[gidx*len(m.specs)+sidx]
+	if res == nil {
+		return LitResult{}
+	}
+	base := m.data[sidx]
+	opt := m.SpecOptimum(spec)
+
+	ret := LitResult{
+		CPU: styleByWeightQ(res.NsPerOp, opt.NsPerOp).Render(qLit(res.NsPerOp, opt.NsPerOp, base.NsPerOp)),
+	}
+	if res.HasMem {
+		ret.Mem = styleByWeightQ(res.BytesPerOp, opt.BytesPerOp).Render(qLit(res.BytesPerOp, opt.BytesPerOp, base.BytesPerOp))
+	}
+	if res.HasAllocs {
+		ret.Alloc = styleByWeightQ(res.AllocsPerOp, opt.AllocsPerOp).Render(qLit(res.AllocsPerOp, opt.AllocsPerOp, base.AllocsPerOp))
+	}
+
+	return ret
+}
+
+func (m *PivotMatrix) AbsoluteInfo(group, spec string) LitResult {
+	gidx := slices.Index(m.groups, group)
+	sidx := slices.Index(m.specs, spec)
+
+	res := m.data[gidx*len(m.specs)+sidx]
+	opt := m.SpecOptimum(spec)
+
+	var ret LitResult
+	if res.NsPerOp != 0 {
+		ret.CPU = styleByWeightQ(res.NsPerOp, opt.NsPerOp).Render(res.NsPerOp.String())
+	}
+	if res.BytesPerOp != 0 {
+		ret.Mem = styleByWeightQ(res.BytesPerOp, opt.BytesPerOp).Render(strconv.FormatInt(res.BytesPerOp, 10))
+	}
+	if res.AllocsPerOp != 0 {
+		ret.Alloc = styleByWeightQ(res.AllocsPerOp, opt.AllocsPerOp).Render(strconv.Itoa(res.AllocsPerOp))
+	}
+
+	return ret
+}
+
+func qLit[T ~int | ~int64](cur T, opt T, base T) string {
+	if opt == 0 {
+		if cur == 0 {
+			return ""
+		}
+
+		return "+" + fmt.Sprint(cur)
+	}
+
+	return fmt.Sprint(float64(cur) / float64(base))
+}
+
 // renderMatrix renders the Pivot (matrix) table per HOW_TO_SHOW_FIX.md:
 //
 //   - the system metadata block as a standalone lipgloss block with a bottom
@@ -103,169 +273,28 @@ func renderMatrix(w io.Writer, res RunResult, records []matchedRecord, relative 
 		return errPivotNoRecords
 	}
 
-	// The master group is the schema others are joined against; it is the
-	// first filter's label (e.g. "Blog" from Blog=BinLog).
-	groupOrder := []string{records[0].group}
-	groupSeen := map[string]bool{records[0].group: true}
-	byGroup := make(map[string][]matchedRecord)
-	specs := make(map[string]bool)
-	for _, rec := range records {
-		if !groupSeen[rec.group] {
-			groupSeen[rec.group] = true
-			groupOrder = append(groupOrder, rec.group)
-		}
-		byGroup[rec.group] = append(byGroup[rec.group], rec)
-		specs[rec.spec] = true
-	}
-
-	// Rows: union of all specs across groups, sorted for determinism.
-	specsOrder := make([]string, 0, len(specs))
-	for spec := range specs {
-		specsOrder = append(specsOrder, spec)
-	}
-	sortStrings(specsOrder)
-
-	// Validation: duplicate spec overlap in the same group is an error.
-	for g, list := range byGroup {
-		seen := make(map[string]bool, len(list))
-		for _, rec := range list {
-			if seen[rec.spec] {
-				return errPivotDuplicateSpec(g, rec.spec)
-			}
-			seen[rec.spec] = true
-		}
-	}
-
-	// Base values per spec for weight computation.
-	baseOf := make(map[string]matchedRecord)
-	for _, rec := range byGroup[records[0].group] {
-		baseOf[rec.spec] = rec
-	}
-
-	// Find optimal values per groups for each spec.
-	optimalSpecs := map[string]*Result{}
-	for _, list := range byGroup {
-		for _, rec := range list {
-			cur := rec.res
-
-			optValue := optimalSpecs[rec.spec]
-			if optValue == nil {
-				optValue = &Result{
-					NsPerOp:     0,
-					BytesPerOp:  0,
-					AllocsPerOp: 0,
-					HasMem:      false,
-					HasAllocs:   false,
-				}
-				*optValue = cur
-				optimalSpecs[rec.spec] = optValue
-				continue
-			}
-
-			optValue.NsPerOp = min(optValue.NsPerOp, cur.NsPerOp)
-
-			if cur.HasMem {
-				if !optValue.HasMem {
-					optValue.HasMem = true
-					optValue.BytesPerOp = cur.BytesPerOp
-				} else {
-					optValue.BytesPerOp = min(optValue.BytesPerOp, cur.BytesPerOp)
-				}
-			}
-
-			if cur.HasAllocs {
-				if !optValue.HasAllocs {
-					optValue.HasAllocs = true
-					optValue.AllocsPerOp = cur.AllocsPerOp
-				} else {
-					optValue.AllocsPerOp = min(optValue.AllocsPerOp, cur.AllocsPerOp)
-				}
+	matrix := NewPivotMatrix(records)
+	var rows [][]string
+	for _, spec := range matrix.specs {
+		var specPergroup []string
+		specPergroup = append(specPergroup, spec)
+		for _, group := range matrix.groups {
+			if relative {
+				lit := matrix.RelativeInfo(group, spec)
+				specPergroup = append(specPergroup, lit.String())
+			} else {
+				lit := matrix.AbsoluteInfo(group, spec)
+				specPergroup = append(specPergroup, lit.String())
 			}
 		}
-	}
-
-	// perGroupMetrics renders the metrics cell for one group/spec pair. The
-	// "C:", "M:" and "A:" markers are styled individually; the segments are
-	// concatenated into a single cell that is fed to table.Row later.
-	perGroupMetrics := func(rec *matchedRecord, optimal *Result, compact bool) string {
-		if rec == nil {
-			return ""
-		}
-		if compact {
-			// Compact Mode: only the duration value, no markers and no
-			// memory metrics.
-			return styleByWeightQ(rec.res.NsPerOp, optimal.NsPerOp).Render(rec.res.NsPerOp.String())
-		}
-
-		s := grayStyle.Render("C:") +
-			styleByWeightQ(rec.res.NsPerOp, optimal.NsPerOp).Render(rec.res.NsPerOp.String())
-		if rec.res.HasMem {
-			s += " " + grayStyle.Render("M:") +
-				styleByWeightQ(rec.res.BytesPerOp, optimal.BytesPerOp).Render(itoa(rec.res.BytesPerOp))
-		}
-		if rec.res.HasAllocs {
-			s += " " + grayStyle.Render("A:") +
-				styleByWeightQ(rec.res.BytesPerOp, optimal.BytesPerOp).Render(itoa(int64(rec.res.AllocsPerOp)))
-		}
-		return s
-	}
-
-	// Compactness: a column (spec) switches to Compact Mode when BytesPerOp
-	// AND AllocsPerOp are exactly 0 across ALL rows of that column. Column
-	// indices correspond 1:1 to groupOrder; group 0 is the first filter.
-	compactColumns := make(map[string]bool)
-	for _, spec := range specsOrder {
-		compact := true
-		for _, g := range groupOrder {
-			if found := findSpec(byGroup[g], spec); found != nil && (found.res.BytesPerOp != 0 || found.res.AllocsPerOp != 0) {
-				compact = false
-				break
-			}
-		}
-		if compact {
-			compactColumns[spec] = true
-		}
-	}
-
-	// Cell styling by weight relative to the base group: the whole metrics
-	// string is colored green when the weight stays in [1.0, 1.05], red when
-	// it exceeds 1.5, and left at the default otherwise. Relative mode renders
-	// the weight itself instead of the absolute metrics.
-	perGroupStyled := func(cur, base *matchedRecord, optimal *Result, compact bool) string {
-		if relative {
-			return relativeCell(cur, base, optimal)
-		}
-
-		return perGroupMetrics(cur, optimalSpecs[cur.spec], compact)
-	}
-
-	// Rows: union of all specs, empty cells for missing joins.
-	rows := make([][]string, 0, len(specsOrder))
-	for _, spec := range specsOrder {
-		row := []string{spec}
-		base := baseOf[spec]
-		for _, g := range groupOrder {
-			found := findSpec(byGroup[g], spec)
-			if found == nil {
-				row = append(row, "")
-				continue
-			}
-
-			var baseRec *matchedRecord
-			if base.res.Name != "" {
-				baseRec = &base
-			}
-
-			row = append(row, perGroupStyled(found, baseRec, optimalSpecs[found.spec], compactColumns[spec]))
-		}
-		rows = append(rows, row)
+		rows = append(rows, specPergroup)
 	}
 
 	// Build the grid with the lipgloss table package: header cells (group
 	// labels and "Spec") are italic; data cells use the shared baseStyle; the
 	// first data column is bold.
 	t := table.New().
-		Headers(append([]string{"Spec"}, groupOrder...)...).
+		Headers(append([]string{"Spec"}, matrix.groups...)...).
 		Rows(rows...).
 		Border(lipgloss.NormalBorder()).
 		BorderStyle(lipgloss.NewStyle().Foreground(lipgloss.Color("#7F7F7F"))).
@@ -286,35 +315,6 @@ func renderMatrix(w io.Writer, res RunResult, records []matchedRecord, relative 
 
 	_, err := io.WriteString(w, out)
 	return err
-}
-
-// relativeCell renders the performance weight of one record against the base
-// group record for the same spec: the base group itself reports 1.00 (the
-// baseline), every other group reports its NsPerOp ratio. A spec absent from
-// the base group has no baseline and renders as an em dash.
-func relativeCell(cur, base *matchedRecord, optimal *Result) string {
-	if optimal == nil || optimal.NsPerOp <= 0 {
-		return grayStyle.Render("--")
-	}
-	cpu := float64(cur.res.NsPerOp) / float64(base.res.NsPerOp)
-
-	memPart := renderRelByWeight("M", cur.res.BytesPerOp, base.res.BytesPerOp, optimal.BytesPerOp)
-	allocPart := renderRelByWeight("A", cur.res.AllocsPerOp, base.res.AllocsPerOp, optimal.AllocsPerOp)
-
-	res := styleByWeightQ(cur.res.NsPerOp, optimal.NsPerOp).Render(fmt.Sprintf("%.2f", cpu))
-
-	if memPart == "" && allocPart == "" {
-		return res
-	}
-
-	res = grayStyle.Render("C:") + res
-	if memPart != "" {
-		res += " " + memPart
-	}
-	if allocPart != "" {
-		res += " " + allocPart
-	}
-	return res
 }
 
 // styleByWeight picks the cell style for a performance weight: bright green in
@@ -338,19 +338,6 @@ func styleByWeightQ[T ~int | ~int64](cur T, optimal T) lipgloss.Style {
 	}
 
 	return styleByWeight(float64(cur) / float64(optimal))
-}
-
-func renderRelByWeight[T ~int | ~int64](letter string, cur, base, optimal T) string {
-	if cur == 0 && optimal == 0 {
-		return ""
-	}
-
-	if optimal == 0 {
-		return grayStyle.Render(letter+":") + degradedStyle.Render("+"+fmt.Sprint(cur))
-	}
-
-	weight := float64(cur) / float64(base)
-	return grayStyle.Render(letter+":") + styleByWeightQ(cur, optimal).Render(fmt.Sprintf("%.2f", weight))
 }
 
 // renderSystemTable renders the os/arch/cpu/package metadata block as a
